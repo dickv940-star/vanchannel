@@ -1,0 +1,32 @@
+name: Laporan mingguan YouTube
+
+on:
+  schedule:
+    - cron: "0 1 * * 1" # Senin 08:00 WIB
+  workflow_dispatch:
+    inputs:
+      task:
+        description: "Perintah untuk agent (kosongkan untuk laporan mingguan)"
+        required: false
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Jalankan agent (read-only)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_TOKEN_JSON: ${{ secrets.GOOGLE_TOKEN_JSON }}
+          TASK: ${{ github.event.inputs.task }}
+        run: |
+          python main.py --read-only --task "${TASK:-Buat laporan mingguan channel: statistik 7 hari terakhir, 3 video terbaik dan terburuk beserta penyebabnya, 5 usulan judul/thumbnail baru, dan 3 prioritas minggu ini. Simpan sebagai laporan-mingguan.md}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: laporan-youtube
+          path: output/
+          if-no-files-found: ignore
