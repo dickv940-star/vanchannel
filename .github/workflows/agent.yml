@@ -1,0 +1,142 @@
+name: Karyawan YouTube
+
+# Cara memberi perintah: buka tab Issues > New issue > tulis perintah.
+# Agent membalas di komentar. Untuk menyetujui usulan ubah channel, balas komentar: /setuju
+on:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created]
+  schedule:
+    - cron: "0 1 * * 1" # Senin 08:00 WIB: laporan mingguan
+  workflow_dispatch:
+    inputs:
+      task:
+        description: "Perintah untuk agent (kosongkan untuk laporan mingguan)"
+        required: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: youtube-agent
+  cancel-in-progress: false
+
+jobs:
+  work:
+    # Hanya pemilik repo yang boleh memerintah lewat Issue/komentar.
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issues' && github.event.sender.login == github.repository_owner) ||
+      (github.event_name == 'issue_comment' && github.event.sender.login == github.repository_owner && !github.event.issue.pull_request)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -r requirements.txt
+
+      - name: Susun perintah
+        id: prep
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          ISSUE: ${{ github.event.issue.number }}
+          COMMENT: ${{ github.event.comment.body }}
+          DISPATCH_TASK: ${{ github.event.inputs.task }}
+        run: |
+          mode=read-only
+          case "$EVENT" in
+            issues|issue_comment)
+              gh issue view "$ISSUE" --json title,body,comments --jq '"Judul issue: \(.title)\n\n[Bos]\n\(.body // "")" + ([.comments[] | "\n\n[" + (if (.author.login | test("github-actions")) then "Agent" else "Bos" end) + "]\n" + (.body // "")] | join(""))' > thread.txt
+              {
+                echo "Perintah dari bos datang lewat GitHub Issue #$ISSUE. Berikut percakapannya (bagian paling bawah adalah perintah terbaru):"
+                echo
+                tail -c 20000 thread.txt
+              } > task.txt
+              if [ "$EVENT" = "issue_comment" ]; then
+                case "$COMMENT" in
+                  /setuju*)
+                    mode=auto-approve
+                    printf '\n\nBos menyetujui (/setuju). Jalankan HANYA aksi ubah channel yang sudah kamu usulkan di percakapan ini, sesuai catatan bos di komentar terakhir. Lalu laporkan hasilnya.\n' >> task.txt
+                    ;;
+                esac
+              fi
+              ;;
+            *)
+              if [ -n "$DISPATCH_TASK" ]; then
+                printf '%s\n' "$DISPATCH_TASK" > task.txt
+              else
+                echo "Buat laporan mingguan channel: statistik 7 hari terakhir, 3 video terbaik dan terburuk beserta penyebabnya, 5 usulan judul/thumbnail baru, dan 3 prioritas minggu ini. Simpan lengkapnya sebagai laporan-mingguan-$(date -u +%F).md" > task.txt
+              fi
+              ;;
+          esac
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+      - name: Jalankan agent
+        env:
+          MODE: ${{ steps.prep.outputs.mode }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          FALLBACK_API_KEY: ${{ secrets.FALLBACK_API_KEY }}
+          FALLBACK_BASE_URL: ${{ vars.FALLBACK_BASE_URL }}
+          FALLBACK_MODEL: ${{ vars.FALLBACK_MODEL }}
+          GOOGLE_TOKEN_JSON: ${{ secrets.GOOGLE_TOKEN_JSON }}
+        run: |
+          python main.py "--$MODE" --task-file task.txt > reply.md 2> run.log || {
+            {
+              echo "Agent gagal dijalankan. Penyebab (baris terakhir log):"
+              echo
+              echo '```'
+              tail -n 3 run.log
+              echo '```'
+              echo
+              echo "Detail lengkap ada di tab Actions."
+            } > reply.md
+          }
+          cat run.log
+
+      - name: Simpan hasil ke repo
+        run: |
+          git config user.name "youtube-agent[bot]"
+          git config user.email "youtube-agent[bot]@users.noreply.github.com"
+          if [ -d output ]; then git add output; fi
+          if [ -d memory ]; then git add memory; fi
+          git -c core.quotepath=false diff --cached --name-only > changed.txt
+          if [ -s changed.txt ]; then
+            git commit -m "Agent YouTube: hasil kerja $(date -u +%F)"
+            for i in 1 2 3; do
+              if git pull --rebase origin "$BRANCH" && git push origin "HEAD:$BRANCH"; then break; fi
+              sleep 3
+            done
+          fi
+        env:
+          BRANCH: ${{ github.event.repository.default_branch }}
+
+      - name: Balas di GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          ISSUE: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          {
+            head -c 60000 reply.md
+            if [ -s changed.txt ]; then
+              printf '\n\n---\n**File tersimpan di repo:**\n'
+              while IFS= read -r f; do
+                printf -- '- [%s](https://github.com/%s/blob/%s/%s)\n' "$f" "$REPO" "$BRANCH" "${f// /%20}"
+              done < changed.txt
+            fi
+          } > final.md
+          case "$EVENT" in
+            issues|issue_comment) gh issue comment "$ISSUE" --body-file final.md ;;
+            *) gh issue create --title "Laporan YouTube $(date -u +%F)" --body-file final.md ;;
+          esac
